@@ -147,7 +147,7 @@ async def run_full_pipeline(
         if detection_mode == "column":
             # Column-wise: compare col1_name vs col2_name within each row.
             # row_duplicates stays empty; cell_duplicates is populated.
-            if compare_files and (methods_config.exact or methods_config.fuzzy):
+            if compare_files and (methods_config.exact or methods_config.fuzzy or methods_config.semantic):
                 fname_cw, fbytes_cw = compare_files[0]
                 col_matches = await loop.run_in_executor(
                     None,
@@ -158,12 +158,17 @@ async def run_full_pipeline(
                         col1_name,
                         col2_name,
                         threshold,
+                        use_exact=methods_config.exact,
+                        use_fuzzy=methods_config.fuzzy,
+                        use_semantic=methods_config.semantic,
+                        sbert_model=sbert_model,
+                        semantic_threshold=semantic_threshold,
                     ),
                 )
                 cell_matches = col_matches
             # row_matches stays []
         else:
-            # Row-wise (default): existing unchanged behaviour.
+            # Row-wise (default): rows use exact + fuzzy; target-column cells also use SBERT.
             if compare_files:
                 row_matches, cell_matches = await loop.run_in_executor(
                     None,
@@ -172,8 +177,13 @@ async def run_full_pipeline(
                         compare_files,
                         threshold,
                         do_row_compare=methods_config.exact or methods_config.fuzzy,
-                        do_cell_compare=methods_config.exact or methods_config.fuzzy,
+                        do_cell_compare=methods_config.exact or methods_config.fuzzy or methods_config.semantic,
                         target_column=target_column,
+                        use_exact=methods_config.exact,
+                        use_fuzzy=methods_config.fuzzy,
+                        use_semantic=methods_config.semantic,
+                        sbert_model=sbert_model,
+                        semantic_threshold=semantic_threshold,
                     ),
                 )
 
@@ -183,6 +193,7 @@ async def run_full_pipeline(
                 duplicate=f"{m.duplicate_label}",
                 type=m.match_type,
                 similarity_pct=_clamp_pct(m.similarity),
+                method=m.method,
             )
             for m in row_matches
         ]
@@ -192,6 +203,7 @@ async def run_full_pipeline(
                 duplicate=f"{m.duplicate_label}",
                 type=m.match_type,
                 similarity_pct=_clamp_pct(m.similarity),
+                method=m.method,
             )
             for m in cell_matches
         ]
@@ -202,17 +214,11 @@ async def run_full_pipeline(
     if methods_config.web_scan or methods_config.ai_detection or methods_config.license_check:
         if detection_mode == "column":
             # Only run on rows that were flagged as duplicate pairs.
-            # Parse row indices from cell_duplicates labels ("filename-RowN-colname").
-            flagged_row_indices: set = set()
-            for pair in cell_duplicates:
-                for label in [pair.original, pair.duplicate]:
-                    parts = label.split("-Row")
-                    if len(parts) >= 2:
-                        row_part = parts[1].split("-")[0]
-                        try:
-                            flagged_row_indices.add(int(row_part))
-                        except ValueError:
-                            pass
+            # Rows are identified by (sheet name, Excel row number) taken directly from the
+            # match objects, so no label parsing is needed.
+            flagged_rows: set = set()
+            for m in cell_matches:
+                flagged_rows.add((m.original_sheet, m.original_row))
 
             col_names_lower = {
                 col1_name.strip().lower(),
@@ -223,8 +229,10 @@ async def run_full_pipeline(
                     col = entry.get("column_name", "").strip().lower()
                     if col not in col_names_lower:
                         continue
-                    row_num = entry.get("row_number")
-                    if row_num not in flagged_row_indices:
+                    # preprocessor row_number counts data rows from 1 (first row under the
+                    # header), so the Excel row is row_number + 1.
+                    excel_row = int(entry.get("row_number") or 0) + 1
+                    if (entry.get("sheet_name") or "", excel_row) not in flagged_rows:
                         continue
                     raw_text = entry.get("text", "")
                     if not raw_text or not raw_text.strip():
@@ -276,7 +284,7 @@ async def run_full_pipeline(
                 raw_text, gpt2_tokenizer, gpt2_model
             )
         if run_license:
-            tasks_inner["license_check"] = detect_license(raw_text)
+            tasks_inner["license_check"] = detect_license(raw_text, threshold=0.5)
 
         try:
             inner_results = await asyncio.gather(
@@ -310,7 +318,13 @@ async def run_full_pipeline(
 
         ai_pct = _clamp_pct(round(_ai_probability(ai_result) * 100, 1))
 
-        if ai_pct < 50.0 and not is_plagiarised:
+        license_result = method_results_inner.get("license_check")
+        license_str = "None"
+        if license_result is not None and getattr(license_result, "has_license", False):
+            primary = getattr(license_result, "primary_license", None)
+            license_str = getattr(primary, "spdx_id", None) or "Detected"
+
+        if ai_pct < 50.0 and not is_plagiarised and license_str == "None":
             return None
 
         source_str = source_url if source_url else "N/A"
@@ -323,6 +337,7 @@ async def run_full_pipeline(
             plagiarised=plagiarised_str,
             source=source_str,
             ai_detected_pct=ai_pct,
+            license=license_str,
         )
 
     if target_entries:
@@ -372,6 +387,9 @@ async def run_full_pipeline(
         "ai_detected_entries": sum(1 for r in web_ai_results if r.ai_detected_pct > 50.0),
         "web_ai_total_entries": len(target_entries),
         "web_ai_returned_entries": len(web_ai_results),
+        "semantic_cell_matches": sum(1 for r in cell_duplicates if r.method == "Semantic"),
+        "license_flagged_entries": sum(1 for r in web_ai_results if r.license != "None"),
+        "detection_mode": detection_mode,
     }
 
     return PipelineRunResult(

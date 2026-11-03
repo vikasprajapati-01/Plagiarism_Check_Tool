@@ -16,11 +16,17 @@ from app.services.preprocessor import preprocess_text
 
 logger = logging.getLogger(__name__)
 
+try:
+    from rapidfuzz.distance import Levenshtein as _RF_LEVENSHTEIN  # C implementation, identical result
+except ImportError:  # falls back to the pure-Python version below
+    _RF_LEVENSHTEIN = None
 
 # ── Levenshtein ───────────────────────────────────────────────────────────────
 
 def levenshtein_distance(str1: str, str2: str) -> int:
     """Minimum character edits (insert/delete/substitute) to transform str1 → str2."""
+    if _RF_LEVENSHTEIN is not None:
+        return int(_RF_LEVENSHTEIN.distance(str1, str2))
     len1, len2 = len(str1), len(str2)
     dp = [[0] * (len2 + 1) for _ in range(len1 + 1)]
 

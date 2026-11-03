@@ -3,17 +3,19 @@ Cross-cell & cross-row comparison for detecting duplicates across
 Excel workbooks. Supports exact + fuzzy (Levenshtein) matching.
 """
 
+import hashlib
 import io
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Dict, List, Optional, Set, Tuple
+import numpy as np
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.services.preprocessor import preprocess_text
-from app.services.fuzzy_match import levenshtein_similarity
+from app.services.fuzzy_match import levenshtein_similarity, fuzzy_match
 
 
 # ── Data models ───────────────────────────────────────────────────────────────
@@ -72,6 +74,7 @@ class MatchPair:
     duplicate_sheet: str = ""
     duplicate_row: int = 0
     duplicate_col: int = 0
+    method: str = ""      # "Exact" / "Fuzzy" / "Semantic"
 
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -207,16 +210,49 @@ def parse_excel_file(file_name, contents, target_column=None, filter_to_target=F
 
 
 # ── Comparison engine ─────────────────────────────────────────────────────────
+# Three methods, each switchable on its own:
+#   Exact    : SHA-256 of the preprocessed text
+#   Fuzzy    : Levenshtein / Jaccard / N-gram  (flagged when ANY of the three reaches its threshold)
+#   Semantic : SBERT cosine similarity on the RAW text (one batched forward pass)
+
+def _sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fuzzy_scores(clean_a, clean_b, threshold):
+    """Return (is_match, best_score_pct) using Levenshtein, Jaccard and N-gram.
+
+    `threshold` is 0-100.  The Levenshtein threshold is threshold/100; Jaccard and
+    N-gram use 0.8x and 0.9x of it (same scaling as fuzzy_match.is_fuzzy_duplicate).
+    """
+    t = threshold / 100.0
+    is_match, s = fuzzy_match(
+        clean_a, clean_b, preprocess=False,
+        levenshtein_threshold=t,
+        jaccard_threshold=t * 0.8,
+        ngram_threshold=t * 0.9,
+    )
+    return is_match, max(s["levenshtein"], s["jaccard"], s["ngram"]) * 100.0
+
+
+def _encode(model, texts):
+    """Unit-length SBERT embeddings for RAW texts, one batched pass."""
+    return model.encode(
+        list(texts), convert_to_numpy=True, normalize_embeddings=True,
+        batch_size=64, show_progress_bar=False,
+    )
+
 
 def _make_match(a_label, b_label, a_text, b_text, mtype, sim, level,
-                a_sheet="", a_row=0, a_col=0, b_sheet="", b_row=0, b_col=0):
+                a_sheet="", a_row=0, a_col=0, b_sheet="", b_row=0, b_col=0, method=""):
     return MatchPair(a_label, b_label, a_text, b_text, mtype, sim, level,
-                     a_sheet, a_row, a_col, b_sheet, b_row, b_col)
+                     a_sheet, a_row, a_col, b_sheet, b_row, b_col, method)
 
 
-def compare_rows(rows, threshold=75.0):
-    """Pairwise row comparison (exact + fuzzy)."""
+def compare_rows(rows, threshold=75.0, use_exact=True, use_fuzzy=True):
+    """Pairwise row comparison (exact SHA-256 + fuzzy)."""
     matches = []
+    hashes = [_sha256(r.combined_cleaned) for r in rows]
     for i, j in combinations(range(len(rows)), 2):
         a, b = rows[i], rows[j]
         if a.file_name == b.file_name and a.sheet_name == b.sheet_name and a.row == b.row:
@@ -224,49 +260,81 @@ def compare_rows(rows, threshold=75.0):
         if not a.combined_cleaned or not b.combined_cleaned:
             continue
 
-        if a.query_cleaned and b.query_cleaned:
-            if a.query_cleaned == b.query_cleaned:
-                query_sim = 100.0
-            else:
-                query_sim = levenshtein_similarity(a.query_cleaned, b.query_cleaned) * 100
-
-            if query_sim < threshold:
+        # Query-column gate: when both rows have a query, the queries must already be alike.
+        if a.query_cleaned and b.query_cleaned and a.query_cleaned != b.query_cleaned:
+            if not use_fuzzy:
+                continue
+            if not _fuzzy_scores(a.query_cleaned, b.query_cleaned, threshold)[0]:
                 continue
 
-        if a.combined_cleaned == b.combined_cleaned and (a.query_cleaned == b.query_cleaned or not a.query_cleaned):
+        same_query = (a.query_cleaned == b.query_cleaned) or not a.query_cleaned
+        if use_exact and same_query and hashes[i] == hashes[j]:
             matches.append(_make_match(
                 a.label, b.label, a.combined_raw, b.combined_raw,
-                "Exact", 100.0, "Row", a.sheet_name, a.row, 0, b.sheet_name, b.row, 0))
-        else:
-            sim = levenshtein_similarity(a.combined_cleaned, b.combined_cleaned) * 100
-            if sim >= threshold:
+                "Exact", 100.0, "Row", a.sheet_name, a.row, 0, b.sheet_name, b.row, 0, "Exact"))
+        elif use_fuzzy:
+            ok, pct = _fuzzy_scores(a.combined_cleaned, b.combined_cleaned, threshold)
+            if ok:
                 matches.append(_make_match(
                     a.label, b.label, a.combined_raw, b.combined_raw,
-                    "Near", round(sim, 1), "Row", a.sheet_name, a.row, 0, b.sheet_name, b.row, 0))
+                    "Near", round(pct, 1), "Row", a.sheet_name, a.row, 0, b.sheet_name, b.row, 0, "Fuzzy"))
     return matches
 
 
-def compare_cells(cells, threshold=75.0):
-    """Pairwise cell comparison. Skips values shorter than 3 chars."""
+def compare_cells(cells, threshold=75.0, use_exact=True, use_fuzzy=True,
+                  use_semantic=False, sbert_model=None, semantic_threshold=0.85):
+    """Pairwise cell comparison (exact SHA-256 + fuzzy + SBERT). Skips values shorter than 3 chars."""
     matches = []
-    for i, j in combinations(range(len(cells)), 2):
-        a, b = cells[i], cells[j]
-        if (a.file_name == b.file_name and a.sheet_name == b.sheet_name
-                and a.row == b.row and a.col == b.col):
-            continue
-        if len(a.cleaned_value) < 3 or len(b.cleaned_value) < 3:
-            continue
+    valid = [k for k, c in enumerate(cells) if len(c.cleaned_value) >= 3]
+    hashes = {k: _sha256(cells[k].cleaned_value) for k in valid}
+    done = set()
 
-        if a.cleaned_value == b.cleaned_value:
-            matches.append(_make_match(
-                a.label, b.label, a.raw_value, b.raw_value,
-                "Exact", 100.0, "Cell", a.sheet_name, a.row, a.col, b.sheet_name, b.row, b.col))
+    def _same_cell(a, b):
+        return (a.file_name == b.file_name and a.sheet_name == b.sheet_name
+                and a.row == b.row and a.col == b.col)
+
+    if use_exact or use_fuzzy:
+        for x in range(len(valid)):
+            for y in range(x + 1, len(valid)):
+                i, j = valid[x], valid[y]
+                a, b = cells[i], cells[j]
+                if _same_cell(a, b):
+                    continue
+                if use_exact and hashes[i] == hashes[j]:
+                    matches.append(_make_match(
+                        a.label, b.label, a.raw_value, b.raw_value, "Exact", 100.0, "Cell",
+                        a.sheet_name, a.row, a.col, b.sheet_name, b.row, b.col, "Exact"))
+                    done.add((i, j))
+                elif use_fuzzy:
+                    ok, pct = _fuzzy_scores(a.cleaned_value, b.cleaned_value, threshold)
+                    if ok:
+                        matches.append(_make_match(
+                            a.label, b.label, a.raw_value, b.raw_value, "Near", round(pct, 1), "Cell",
+                            a.sheet_name, a.row, a.col, b.sheet_name, b.row, b.col, "Fuzzy"))
+                        done.add((i, j))
+
+    if use_semantic and len(valid) > 1:
+        if sbert_model is None:
+            import logging as _logging
+            _logging.getLogger(__name__).warning("compare_cells: semantic requested but SBERT is not loaded — skipped.")
         else:
-            sim = levenshtein_similarity(a.cleaned_value, b.cleaned_value) * 100
-            if sim >= threshold:
-                matches.append(_make_match(
-                    a.label, b.label, a.raw_value, b.raw_value,
-                    "Near", round(sim, 1), "Cell", a.sheet_name, a.row, a.col, b.sheet_name, b.row, b.col))
+            emb = _encode(sbert_model, [cells[k].raw_value for k in valid])
+            block = 1000  # limits memory of the similarity matrix
+            for start in range(0, len(valid), block):
+                sims = emb[start:start + block] @ emb.T
+                for r_off, y in np.argwhere(sims >= semantic_threshold):
+                    x = start + int(r_off)
+                    y = int(y)
+                    if y <= x:
+                        continue
+                    i, j = valid[x], valid[y]
+                    a, b = cells[i], cells[j]
+                    if (i, j) in done or _same_cell(a, b):
+                        continue
+                    matches.append(_make_match(
+                        a.label, b.label, a.raw_value, b.raw_value, "Near",
+                        round(float(sims[r_off, y]) * 100.0, 1), "Cell",
+                        a.sheet_name, a.row, a.col, b.sheet_name, b.row, b.col, "Semantic"))
     return matches
 
 
@@ -276,24 +344,22 @@ def compare_columns_within_rows(
     col1_name: str,
     col2_name: str,
     threshold: float = 75.0,
+    use_exact: bool = True,
+    use_fuzzy: bool = True,
+    use_semantic: bool = False,
+    sbert_model=None,
+    semantic_threshold: float = 0.85,
 ) -> List[MatchPair]:
     """Compare two named columns WITHIN the same row — no cross-row comparison.
 
-    For each data row in the workbook, col1_name[RowN] is compared against
-    col2_name[RowN] only.  col1_name[RowN] is NEVER compared against
-    col2_name[RowM] where M != N.
+    For each data row, col1_name[RowN] is compared against col2_name[RowN] only.
 
-    Args:
-        file_name:  Display name used in labels (e.g. ``"dataset.xlsx"``).
-        contents:   Raw bytes of the XLSX file.
-        col1_name:  Header name of the first column to compare.
-        col2_name:  Header name of the second column to compare.
-        threshold:  Minimum fuzzy similarity (0–100) to flag as Near-duplicate.
-
-    Returns:
-        A list of MatchPair objects (``level="Cell"``) sorted by similarity
-        descending, ready to slot into the Cell-to-Cell sheet.
-        Labels use the format ``"{file_name}-Row{row_idx}-{col_name}"``.
+    Per row:
+      * Exact    : SHA-256 of the preprocessed texts is identical.
+      * Near     : any of Levenshtein / Jaccard / N-gram reaches its threshold
+                   OR SBERT cosine similarity >= semantic_threshold.
+    The reported similarity is the highest score among the methods that fired.
+    Labels use the cell format "{file}-{sheet}-{col_letter}{row}" (e.g. data.xlsx-Sheet1-D5).
     """
     import logging as _logging
     _log = _logging.getLogger(__name__)
@@ -301,110 +367,88 @@ def compare_columns_within_rows(
     col1_lower = col1_name.strip().lower()
     col2_lower = col2_name.strip().lower()
 
-    matches: List[MatchPair] = []
+    # (sheet, excel_row, col1_idx, col2_idx, raw1, raw2, clean1, clean2)
+    pairs: list = []
 
     wb = load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
 
     for sname in wb.sheetnames:
         ws = wb[sname]
 
-        # ── Read header row ──────────────────────────────────────────────────
         header_row = next(ws.iter_rows(max_row=1, values_only=True), None)
         if header_row is None:
-            _log.warning(
-                "compare_columns_within_rows: sheet '%s' has no header row — skipping.",
-                sname,
-            )
+            _log.warning("compare_columns_within_rows: sheet '%s' has no header row — skipping.", sname)
             continue
 
-        # Build case-insensitive header → 0-based index map
         header_map: Dict[str, int] = {}
         for ci, val in enumerate(header_row):
             if val is not None:
                 header_map[str(val).strip().lower()] = ci
 
-        # Resolve column indices (0-based)
         col1_idx = header_map.get(col1_lower)
         col2_idx = header_map.get(col2_lower)
-
-        if col1_idx is None:
-            _log.warning(
-                "compare_columns_within_rows: column '%s' not found in sheet '%s' — skipping sheet.",
-                col1_name, sname,
-            )
-            continue
-        if col2_idx is None:
-            _log.warning(
-                "compare_columns_within_rows: column '%s' not found in sheet '%s' — skipping sheet.",
-                col2_name, sname,
-            )
+        if col1_idx is None or col2_idx is None:
+            _log.warning("compare_columns_within_rows: column(s) not found in sheet '%s' — skipping sheet.", sname)
             continue
 
-        # ── Iterate data rows (row_idx is 1-based; header is row 1) ─────────
-        for row_idx, row in enumerate(
-            ws.iter_rows(min_row=2, values_only=True), start=2
-        ):
-            # Safely extract cell values (row may be shorter than header)
+        for row_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
             raw1 = row[col1_idx] if col1_idx < len(row) else None
             raw2 = row[col2_idx] if col2_idx < len(row) else None
-
-            # Skip if either cell is empty / None
             if raw1 is None or raw2 is None:
                 continue
-
-            str1 = str(raw1).strip()
-            str2 = str(raw2).strip()
-
+            str1, str2 = str(raw1).strip(), str(raw2).strip()
             if not str1 or not str2:
                 continue
-
-            # Clean both values using the existing preprocessor
-            clean1 = preprocess_text(str1)
-            clean2 = preprocess_text(str2)
-
-            if not clean1 or not clean2:
-                continue
-
-            # Build labels: "{file_name}-Row{row_idx}-{col_name}"
-            label1 = f"{file_name}-Row{row_idx}-{col1_name}"
-            label2 = f"{file_name}-Row{row_idx}-{col2_name}"
-
-            if clean1 == clean2:
-                # Exact match
-                matches.append(
-                    MatchPair(
-                        original_label=label1,
-                        duplicate_label=label2,
-                        original_text=str1,
-                        duplicate_text=str2,
-                        match_type="Exact",
-                        similarity=100.0,
-                        level="Cell",
-                    )
-                )
-            else:
-                sim = levenshtein_similarity(clean1, clean2) * 100
-                if sim >= threshold:
-                    # Near match
-                    matches.append(
-                        MatchPair(
-                            original_label=label1,
-                            duplicate_label=label2,
-                            original_text=str1,
-                            duplicate_text=str2,
-                            match_type="Near",
-                            similarity=round(sim, 1),
-                            level="Cell",
-                        )
-                    )
+            pairs.append((sname, row_idx, col1_idx, col2_idx, str1, str2,
+                          preprocess_text(str1), preprocess_text(str2)))
 
     wb.close()
 
+    # SBERT: one batched pass per column, on the RAW text, cosine = dot product of unit vectors.
+    cos = None
+    if use_semantic and pairs:
+        if sbert_model is None:
+            _log.warning("compare_columns_within_rows: semantic requested but SBERT is not loaded — skipped.")
+        else:
+            e1 = _encode(sbert_model, [p[4] for p in pairs])
+            e2 = _encode(sbert_model, [p[5] for p in pairs])
+            cos = np.sum(e1 * e2, axis=1)
+
+    matches: List[MatchPair] = []
+    for k, (sname, row_idx, c1, c2, str1, str2, clean1, clean2) in enumerate(pairs):
+        label1 = f"{file_name}-{sname}-{get_column_letter(c1 + 1)}{row_idx}"
+        label2 = f"{file_name}-{sname}-{get_column_letter(c2 + 1)}{row_idx}"
+        both_clean = bool(clean1) and bool(clean2)
+
+        mtype, method, sim = None, "", 0.0
+        if use_exact and both_clean and _sha256(clean1) == _sha256(clean2):
+            mtype, method, sim = "Exact", "Exact", 100.0
+        else:
+            if use_fuzzy and both_clean:
+                ok, pct = _fuzzy_scores(clean1, clean2, threshold)
+                if ok:
+                    mtype, method, sim = "Near", "Fuzzy", pct
+            if cos is not None:
+                sem_pct = max(0.0, float(cos[k])) * 100.0
+                if sem_pct >= semantic_threshold * 100.0 and sem_pct > sim:
+                    mtype, method, sim = "Near", "Semantic", sem_pct
+
+        if mtype:
+            matches.append(MatchPair(
+                original_label=label1, duplicate_label=label2,
+                original_text=str1, duplicate_text=str2,
+                match_type=mtype, similarity=round(sim, 1), level="Cell",
+                original_sheet=sname, original_row=row_idx, original_col=c1 + 1,
+                duplicate_sheet=sname, duplicate_row=row_idx, duplicate_col=c2 + 1,
+                method=method,
+            ))
+
     matches.sort(key=lambda m: m.similarity, reverse=True)
     _log.info(
-        "compare_columns_within_rows: %d pairs flagged "
-        "(col1='%s', col2='%s', threshold=%.1f)",
-        len(matches), col1_name, col2_name, threshold,
+        "compare_columns_within_rows: %d pairs flagged (col1='%s', col2='%s', fuzzy>=%.1f, sbert>=%.2f, "
+        "exact=%s, fuzzy=%s, semantic=%s)",
+        len(matches), col1_name, col2_name, threshold, semantic_threshold,
+        use_exact, use_fuzzy, use_semantic,
     )
     return matches
 
@@ -412,14 +456,18 @@ def compare_columns_within_rows(
 # ── Main entry point ──────────────────────────────────────────────────────────
 
 def run_cross_comparison(files, threshold=75.0, do_row_compare=True,
-                         do_cell_compare=True, target_column="auto"):
+                         do_cell_compare=True, target_column="auto",
+                         use_exact=True, use_fuzzy=True, use_semantic=False,
+                         sbert_model=None, semantic_threshold=0.85):
     """Parse files and run cross-comparison. Returns (row_matches, cell_matches).
 
     Row-row comparison: uses the FULL row (all columns concatenated) so that
     we detect duplicate rows regardless of which column is the query column.
+    Methods: exact (SHA-256) + fuzzy.
 
     Cell-cell comparison: restricted to the target_column only (query column),
     so we flag duplicate query texts across sheets/files.
+    Methods: exact (SHA-256) + fuzzy + semantic (SBERT).
     """
     all_rows: List[RowRef] = []
     all_cells: List[CellRef] = []
@@ -427,7 +475,6 @@ def run_cross_comparison(files, threshold=75.0, do_row_compare=True,
     for fname, contents in files:
         # Full-row parse: no column filter so every cell in the row is included.
         if do_row_compare:
-            # Row compare: keep all columns, but track target column as the primary text.
             rows, _ = parse_excel_file(fname, contents, target_column=target_column, filter_to_target=False)
             all_rows.extend(rows)
 
@@ -436,8 +483,16 @@ def run_cross_comparison(files, threshold=75.0, do_row_compare=True,
             _, cells = parse_excel_file(fname, contents, target_column, filter_to_target=True)
             all_cells.extend(cells)
 
-    row_matches = compare_rows(all_rows, threshold) if do_row_compare else []
-    cell_matches = compare_cells(all_cells, threshold) if do_cell_compare else []
+    row_matches = (
+        compare_rows(all_rows, threshold, use_exact=use_exact, use_fuzzy=use_fuzzy)
+        if do_row_compare else []
+    )
+    cell_matches = (
+        compare_cells(all_cells, threshold, use_exact=use_exact, use_fuzzy=use_fuzzy,
+                      use_semantic=use_semantic, sbert_model=sbert_model,
+                      semantic_threshold=semantic_threshold)
+        if do_cell_compare else []
+    )
 
     row_matches.sort(key=lambda m: m.similarity, reverse=True)
     cell_matches.sort(key=lambda m: m.similarity, reverse=True)

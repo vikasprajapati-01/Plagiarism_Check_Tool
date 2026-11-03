@@ -32,6 +32,7 @@ class DuplicatePairResult(BaseModel):
     duplicate: str
     type: str
     similarity_pct: float
+    method: str = ""
 
 
 class WebAiEntryResult(BaseModel):
@@ -39,6 +40,7 @@ class WebAiEntryResult(BaseModel):
     plagiarised: str
     source: str
     ai_detected_pct: float
+    license: str = "None"
 
 
 class PipelineRunResult(BaseModel):

@@ -13,7 +13,7 @@ import pandas as pd
 # Lightweight stop word list to drop common fillers.
 STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into",
-    "is", "it", "no", "not", "of", "on", "or", "such", "that", "the", "their", "then",
+    "is", "it", "of", "on", "or", "such", "that", "the", "their", "then",
     "there", "these", "they", "this", "to", "was", "will", "with",
 }
 
@@ -31,7 +31,10 @@ def preprocess_text(text: str) -> str:
     normalized = _normalize_unicode(str(text)).lower()
 
     # Strip punctuation and symbols; keep alphanumerics and whitespace.
-    normalized = re.sub(r"[^a-z0-9\s]", " ", normalized)
+    normalized = "".join(
+        ch if (ch.isalnum() or ch.isspace() or unicodedata.category(ch)[0] == "M") else " "
+        for ch in normalized
+    )
 
     # Collapse runs of whitespace and remove stop words.
     tokens = re.split(r"\s+", normalized.strip())
